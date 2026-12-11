@@ -2,6 +2,7 @@ package ru.glxyprog.podcast
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.widget.VideoView
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
@@ -41,6 +42,10 @@ class MainActivity : Activity() {
     private val githubRepo = "userwithroot/glxyprog-app"
     // Если цвет шторки определился неверно — впишите свой, например "#0A0A1F"
     private val fixedColor = ""
+    // Заставка с видео: файл app/src/main/res/raw/splash.mp4
+    private val splashMuted = true          // false, если нужен звук
+    private val splashBackground = "#000000" // цвет полей вокруг видео
+    private val splashMaxMs = 6000L          // максимум, сколько показывать видео
     // =======================
 
     private lateinit var webView: WebView
@@ -51,6 +56,8 @@ class MainActivity : Activity() {
     private var startTime = 0L
     private var downloadId = -1L
     private var brandColor = Color.parseColor("#101018")
+    private var videoDone = true
+    private var pageReady = false
 
     private val cleanCss = "(function(){var s=document.createElement('style');" +
         "s.innerHTML='*{-webkit-tap-highlight-color:transparent!important;" +
@@ -216,6 +223,7 @@ class MainActivity : Activity() {
             splashShown = false
         } else {
             webView.loadUrl(siteUrl)
+            setupSplashVideo()
             checkForUpdate()
         }
     }
@@ -267,8 +275,13 @@ class MainActivity : Activity() {
 
     // ---------- Загрузочный экран ----------
 
-    private fun hideSplash() {
-        if (!splashShown) return
+        private fun hideSplash() {
+        pageReady = true
+        tryHideSplash()
+    }
+
+    private fun tryHideSplash() {
+        if (!splashShown || !pageReady || !videoDone) return
         splashShown = false
         val wait = 900 - (System.currentTimeMillis() - startTime)
         splash.postDelayed({
@@ -276,6 +289,34 @@ class MainActivity : Activity() {
                 splash.visibility = View.GONE
             }.start()
         }, if (wait > 0) wait else 0)
+    }
+
+    private fun setupSplashVideo() {
+        val resId = resources.getIdentifier("splash", "raw", packageName)
+        if (resId == 0) return // видео нет — остаётся заставка с иконкой
+        splash.removeAllViews()
+        splash.setBackgroundColor(Color.parseColor(splashBackground))
+        val video = VideoView(this)
+        splash.addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        videoDone = false
+        video.setOnPreparedListener { mp ->
+            if (splashMuted) mp.setVolume(0f, 0f)
+        }
+        video.setOnCompletionListener {
+            videoDone = true
+            tryHideSplash()
+        }
+        video.setOnErrorListener { _, _, _ ->
+            videoDone = true
+            tryHideSplash()
+            true
+        }
+        video.setVideoURI(Uri.parse("android.resource://$packageName/$resId"))
+        video.start()
+        splash.postDelayed({
+            videoDone = true
+            tryHideSplash()
+        }, splashMaxMs)
     }
 
     // ---------- Обновления через GitHub Releases ----------
