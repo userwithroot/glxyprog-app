@@ -2,6 +2,16 @@ package ru.glxyprog.podcast
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.content.pm.PackageManager
+import android.webkit.JavascriptInterface
+import android.graphics.drawable.GradientDrawable
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
@@ -68,6 +78,75 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
 
+    // Системный медиаплеер Android для HTML5 audio на сайте
+    private lateinit var mediaSession: MediaSession
+    private var audioPlaying = false
+    private var audioTitle = "Galaxy Progressive Podcast"
+    private var audioArtist = "V.V.F."
+    private var audioAlbum = "Galaxy Progressive"
+    private var audioDuration = 0L
+    private var audioPosition = 0L
+    private var pendingMediaAction: String? = null
+    private val mediaNotificationId = 7311
+    private val mediaChannelId = "glxyprog_media"
+
+    private val audioWatcherJs = """
+        (function() {
+          if (window.__gpAudioWatcherInstalled) return;
+          window.__gpAudioWatcherInstalled = true;
+          var activeAudio = null;
+          var known = new WeakSet();
+          function clean(v) { return (v || '').replace(/\s+/g, ' ').trim().slice(0, 180); }
+          function attach(a) {
+            if (!a || known.has(a)) return;
+            known.add(a);
+            ['play','pause','ended','loadedmetadata','timeupdate','durationchange'].forEach(function(ev) {
+              a.addEventListener(ev, function() {
+                if (ev === 'play') activeAudio = a;
+                if (!activeAudio) activeAudio = a;
+                if (window.AndroidAudio && window.AndroidAudio.onAudioEvent) {
+                  var card = a.closest('[data-title], article, li, .episode, .track, .player') || a.parentElement;
+                  var heading = card && card.querySelector('h1,h2,h3,[class*=title],[data-title]');
+                  var title = clean(a.getAttribute('data-title') || (card && card.getAttribute('data-title')) ||
+                    (heading && heading.textContent) || a.getAttribute('title') ||
+                    (document.querySelector('meta[property="og:title"]') || {}).content || document.title || 'Galaxy Progressive Podcast');
+                  var artist = clean(a.getAttribute('data-artist') || (card && card.getAttribute('data-artist')) ||
+                    (document.querySelector('meta[name="author"]') || {}).content || 'Galaxy Progressive Podcast');
+                  var img = card && card.querySelector('img');
+                  var artwork = (img && (img.currentSrc || img.src)) ||
+                    ((document.querySelector('meta[property="og:image"]') || {}).content || '');
+                  window.AndroidAudio.onAudioEvent(JSON.stringify({
+                    event: ev, title: title, artist: artist, artwork: artwork,
+                    playing: !a.paused && !a.ended,
+                    duration: isFinite(a.duration) ? Math.round(a.duration * 1000) : 0,
+                    position: Math.round((a.currentTime || 0) * 1000),
+                    index: Array.prototype.indexOf.call(document.querySelectorAll('audio'), a)
+                  }));
+                }
+              });
+            });
+            if (!a.paused && !a.ended) activeAudio = a;
+          }
+          function scan(root) {
+            if (root && root.matches && root.matches('audio')) attach(root);
+            if (root && root.querySelectorAll) root.querySelectorAll('audio').forEach(attach);
+          }
+          scan(document);
+          new MutationObserver(function(records) {
+            records.forEach(function(r) { r.addedNodes.forEach(scan); });
+          }).observe(document.documentElement, {childList:true, subtree:true});
+          window.__gpMediaControl = function(action) {
+            var a = activeAudio;
+            if (!a || !document.contains(a)) a = document.querySelector('audio');
+            if (!a) return;
+            if (action === 'play') { var p = a.play(); if (p && p.catch) p.catch(function(){}); }
+            else if (action === 'pause') a.pause();
+            else if (a.paused) { var p2 = a.play(); if (p2 && p2.catch) p2.catch(function(){}); }
+            else a.pause();
+          };
+        })();
+    """.trimIndent()
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,6 +165,8 @@ class MainActivity : Activity() {
 
         webView = WebView(this)
         webView.setBackgroundColor(brandColor)
+        webView.addJavascriptInterface(AudioBridge(), "AndroidAudio")
+        setupMediaSession()
 
         // Экран «нет интернета»
         offlineView = LinearLayout(this).apply {
@@ -127,18 +208,13 @@ class MainActivity : Activity() {
             }
             box.addView(ImageView(context).apply {
                 setImageResource(R.drawable.ic_launcher)
-                scaleType = ImageView.ScaleType.FIT_CENTER
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = GradientDrawable().apply {
+                    cornerRadius = 24f * density
+                    setColor(Color.TRANSPARENT)
+                }
+                clipToOutline = true
             }, LinearLayout.LayoutParams((140 * density).toInt(), (140 * density).toInt()))
-            box.addView(TextView(context).apply {
-                text = "GALAXY PROGRESSIVE"
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                letterSpacing = 0.15f
-                gravity = Gravity.CENTER
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (20 * density).toInt() })
             addView(box, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         }
 
@@ -183,10 +259,12 @@ class MainActivity : Activity() {
                 if (!hasError) {
                     offlineView.visibility = View.GONE
                     view?.evaluateJavascript(cleanCss, null)
+                    view?.evaluateJavascript(audioWatcherJs, null)
                     if (fixedColor.isEmpty()) {
                         view?.evaluateJavascript(detectColorJs) { result -> onColorDetected(result) }
                     }
                     hideSplash()
+                    runPendingMediaAction()
                 }
             }
 
@@ -217,8 +295,168 @@ class MainActivity : Activity() {
             splashShown = false
         } else {
             webView.loadUrl(siteUrl)
+            handleMediaIntent(intent)
             checkForUpdate()
         }
+    }
+
+    // ---------- Системный аудиоплеер ----------
+
+    private inner class AudioBridge {
+        @JavascriptInterface
+        fun onAudioEvent(payload: String) {
+            runOnUiThread {
+                try {
+                    val data = JSONObject(payload)
+                    val event = data.optString("event")
+                    audioTitle = data.optString("title", audioTitle).ifBlank { audioTitle }
+                    audioArtist = data.optString("artist", audioArtist).ifBlank { audioArtist }
+                    audioDuration = data.optLong("duration", audioDuration)
+                    audioPosition = data.optLong("position", audioPosition)
+                    audioPlaying = data.optBoolean("playing", audioPlaying)
+                    updateMediaMetadata()
+                    updatePlaybackState()
+                    if (event == "play" || event == "pause" || event == "ended") {
+                        if (event == "play") {
+                            mediaSession.isActive = true
+                            requestNotificationPermissionIfNeeded()
+                        }
+                        updateMediaNotification()
+                    }
+                } catch (_: Exception) { }
+            }
+        }
+    }
+
+    private fun setupMediaSession() {
+        mediaSession = MediaSession(this, "GalaxyProgressiveMediaSession")
+        mediaSession.setFlags(
+            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+        )
+        mediaSession.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() { controlWebAudio("play") }
+            override fun onPause() { controlWebAudio("pause") }
+            override fun onStop() { controlWebAudio("pause") }
+        })
+        updateMediaMetadata()
+        updatePlaybackState()
+    }
+
+    private fun controlWebAudio(action: String) {
+        if (!::webView.isInitialized) {
+            pendingMediaAction = action
+            return
+        }
+        webView.post {
+            webView.evaluateJavascript("if(window.__gpMediaControl)window.__gpMediaControl('$action');", null)
+        }
+    }
+
+    private fun runPendingMediaAction() {
+        val action = pendingMediaAction ?: return
+        pendingMediaAction = null
+        controlWebAudio(action)
+    }
+
+    private fun updateMediaMetadata() {
+        if (!::mediaSession.isInitialized) return
+        val metadata = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, audioTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, audioArtist)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, audioAlbum)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, audioDuration)
+            .build()
+        mediaSession.setMetadata(metadata)
+    }
+
+    private fun updatePlaybackState() {
+        if (!::mediaSession.isInitialized) return
+        val state = if (audioPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
+        mediaSession.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(actions)
+                .setState(state, audioPosition, if (audioPlaying) 1f else 0f)
+                .build()
+        )
+    }
+
+    private fun createMediaPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            this.action = action
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
+        return PendingIntent.getActivity(this, requestCode, intent, flags)
+    }
+
+    private fun updateMediaNotification() {
+        if (!::mediaSession.isInitialized) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!audioPlaying && audioPosition == 0L) {
+            manager.cancel(mediaNotificationId)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel(mediaChannelId, "Воспроизведение", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, mediaChannelId)
+            else Notification.Builder(this)
+        val toggleAction = if (audioPlaying) "media_pause" else "media_play"
+        val toggleIcon = if (audioPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val notification = builder
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(audioTitle)
+            .setContentText(audioArtist)
+            .setContentIntent(createMediaPendingIntent("media_open", 7314))
+            .setOngoing(audioPlaying)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .addAction(toggleIcon, if (audioPlaying) "Пауза" else "Продолжить", createMediaPendingIntent(toggleAction, 7312))
+            .setStyle(Notification.MediaStyle().setMediaSession(mediaSession.sessionToken).setShowActionsInCompactView(0))
+            .build()
+        try { manager.notify(mediaNotificationId, notification) } catch (_: SecurityException) { }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7313)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 7313 && grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            updateMediaNotification()
+        }
+    }
+
+    private fun handleMediaIntent(intent: Intent?) {
+        when (intent?.action) {
+            "media_play" -> pendingMediaAction = "play"
+            "media_pause" -> pendingMediaAction = "pause"
+            "media_open" -> { }
+        }
+        if (pageReady && webViewReady()) runPendingMediaAction()
+    }
+
+    private fun webViewReady(): Boolean = ::webView.isInitialized
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleMediaIntent(intent)
     }
 
     // ---------- Цвет шторки ----------
@@ -386,6 +624,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(onDownloaded) } catch (_: Exception) {}
+        if (::mediaSession.isInitialized) {
+            mediaSession.isActive = false
+            mediaSession.release()
+        }
         super.onDestroy()
     }
 
