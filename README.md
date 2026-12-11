@@ -1,6 +1,6 @@
 # 🪐 Galaxy Progressive Podcast — приложение для Android
 
-Неофициальное удобное приложение для [glxyprog.ru](https://glxyprog.ru/): подкасты и онлайн-радио Galaxy Progressive в один тап, без браузера.
+Удобное приложение для [glxyprog.ru](https://glxyprog.ru/): подкасты и онлайн-радио Galaxy Progressive в один тап, без браузера.
 
 **Новые выпуски подкаста выходят каждый четверг!**
 
