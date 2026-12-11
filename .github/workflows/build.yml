@@ -1,7 +1,15 @@
 name: Build APK
 on:
   push:
+    paths:
+      - 'app/**'
+      - '*.kts'
+      - '.github/workflows/**'
   workflow_dispatch:
+
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,8 +22,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
+      - run: gradle assembleRelease -Pvc=${{ github.run_number }}
+      - run: mv app/build/outputs/apk/release/app-release.apk GalaxyProg.apk
+      - uses: softprops/action-gh-release@v2
         with:
-          name: GalaxyProg-apk
-          path: app/build/outputs/apk/debug/*.apk
+          tag_name: v${{ github.run_number }}
+          name: Версия ${{ github.run_number }}
+          files: GalaxyProg.apk
+          make_latest: true
