@@ -38,7 +38,7 @@ class MainActivity : Activity() {
     private val siteUrl = "https://glxyprog.ru/"
     private val siteHost = "glxyprog.ru"
     // Репозиторий, откуда берутся обновления: "логин/имя_репозитория"
-    private val githubRepo = "userwithroot/ИМЯ_РЕПОЗИТОРИЯ"
+    private val githubRepo = "userwithroot/glxyprog-app"
     // Если цвет шторки определился неверно — впишите свой, например "#0A0A1F"
     private val fixedColor = ""
     // =======================
