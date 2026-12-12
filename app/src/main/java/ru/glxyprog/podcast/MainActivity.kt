@@ -2,29 +2,28 @@ package ru.glxyprog.podcast
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.media.MediaMetadata
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
-import android.content.pm.PackageManager
-import android.webkit.JavascriptInterface
-import android.graphics.drawable.GradientDrawable
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -51,6 +50,8 @@ class MainActivity : Activity() {
     private val githubRepo = "userwithroot/glxyprog-app"
     // Если цвет шторки определился неверно — впишите свой, например "#0A0A1F"
     private val fixedColor = ""
+    // Через сколько мс заставка исчезнет в любом случае (защита от «зависания»)
+    private val splashMaxMs = 6000L
     // =======================
 
     private lateinit var webView: WebView
@@ -62,11 +63,20 @@ class MainActivity : Activity() {
     private var downloadId = -1L
     private var brandColor = Color.parseColor("#101018")
     private var pageReady = false
+    private var scriptsInjected = false
 
-    private val cleanCss = "(function(){var s=document.createElement('style');" +
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var pendingAudio: JSONObject? = null
+    private val applyPendingAudio = Runnable {
+        pendingAudio?.let { applyAudioState(it) }
+        pendingAudio = null
+    }
+
+    private val cleanCss = "(function(){if(document.getElementById('gp-clean'))return;" +
+        "var s=document.createElement('style');s.id='gp-clean';" +
         "s.innerHTML='*{-webkit-tap-highlight-color:transparent!important;" +
         "-webkit-touch-callout:none;outline:none!important}';" +
-        "document.head.appendChild(s);})()"
+        "(document.head||document.documentElement).appendChild(s);})()"
 
     private val detectColorJs = "(function(){" +
         "var m=document.querySelector('meta[name=theme-color]');" +
@@ -78,71 +88,160 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
 
-    // Системный медиаплеер Android для HTML5 audio на сайте
-    private lateinit var mediaSession: MediaSession
-    private var audioPlaying = false
-    private var audioTitle = "Galaxy Progressive Podcast"
-    private var audioArtist = "V.V.F."
-    private var audioAlbum = "Galaxy Progressive"
-    private var audioDuration = 0L
-    private var audioPosition = 0L
-    private var pendingMediaAction: String? = null
-    private val mediaNotificationId = 7311
-    private val mediaChannelId = "glxyprog_media"
-
+    // Скрипт следит за <audio> на сайте, сообщает приложению о состоянии
+    // и принимает команды: play, pause, toggle, seek, seekby, next, prev
     private val audioWatcherJs = """
         (function() {
           if (window.__gpAudioWatcherInstalled) return;
           window.__gpAudioWatcherInstalled = true;
-          var activeAudio = null;
+          var active = null;
           var known = new WeakSet();
+          var lastSync = 0;
+
           function clean(v) { return (v || '').replace(/\s+/g, ' ').trim().slice(0, 180); }
+          function abs(u) { try { return u ? new URL(u, location.href).href : ''; } catch (e) { return ''; } }
+          function srcOf(a) { return a.currentSrc || a.src || ''; }
+          function isLive(a) {
+            var d = a.duration;
+            return d === Infinity || (isNaN(d) && /\/listen\//i.test(srcOf(a)));
+          }
+          function tracks() {
+            return Array.prototype.filter.call(document.querySelectorAll('audio'), function(x) {
+              return (srcOf(x) || x.querySelector('source')) && !isLive(x);
+            });
+          }
+          function findCard(a) {
+            var c = a.closest('[data-title], article, li, .episode, .track, .player, .card, .item');
+            if (c) return c;
+            var n = a.parentElement, best = a.parentElement;
+            for (var i = 0; i < 6 && n && n !== document.body; i++) {
+              if (n.querySelectorAll('audio').length > 1) break;
+              best = n; n = n.parentElement;
+            }
+            return best;
+          }
+          function pickImage(card) {
+            if (!card) return '';
+            var imgs = card.querySelectorAll('img');
+            var fallback = '';
+            for (var i = 0; i < imgs.length; i++) {
+              var im = imgs[i];
+              var s = im.currentSrc || im.src || '';
+              if (!s || /^data:/.test(s)) continue;
+              var tag = (s + ' ' + (im.alt || '') + ' ' + (im.className || '')).toLowerCase();
+              if (/logo|icon|avatar|lastfm/.test(tag)) continue;
+              if (/cover|artwork|thumb|poster|episode/.test(tag)) return s;
+              if (!fallback) fallback = s;
+            }
+            return fallback;
+          }
+          function metaContent(sel) { var m = document.querySelector(sel); return m ? m.content : ''; }
+          function titleOf(a, card) {
+            var h = card && card.querySelector('h1,h2,h3,h4,[class*=title],[data-title]');
+            return clean(a.getAttribute('data-title') ||
+              (card && card.getAttribute && card.getAttribute('data-title')) ||
+              (h && h.textContent) || a.getAttribute('title') ||
+              metaContent('meta[property="og:title"]') || document.title || 'Galaxy Progressive Podcast');
+          }
+          function report(ev, a) {
+            if (!window.AndroidAudio || !window.AndroidAudio.onAudioEvent) return;
+            var card = findCard(a);
+            var live = isLive(a);
+            var list = tracks();
+            var idx = list.indexOf(a);
+            var art = pickImage(card) || metaContent('meta[property="og:image"]');
+            var artist = clean(a.getAttribute('data-artist') ||
+              (card && card.getAttribute && card.getAttribute('data-artist')) ||
+              metaContent('meta[name="author"]') || 'Galaxy Progressive Podcast');
+            window.AndroidAudio.onAudioEvent(JSON.stringify({
+              event: ev,
+              title: titleOf(a, card),
+              artist: artist,
+              artwork: abs(art),
+              playing: !a.paused && !a.ended,
+              live: live,
+              duration: (isFinite(a.duration) && a.duration > 0) ? Math.round(a.duration * 1000) : 0,
+              position: Math.round((a.currentTime || 0) * 1000),
+              hasPrev: !live,
+              hasNext: !live && idx >= 0 && idx < list.length - 1
+            }));
+          }
           function attach(a) {
             if (!a || known.has(a)) return;
             known.add(a);
-            ['play','pause','ended','loadedmetadata','timeupdate','durationchange'].forEach(function(ev) {
+            ['play', 'pause', 'ended', 'loadedmetadata', 'durationchange', 'seeked', 'ratechange'].forEach(function(ev) {
               a.addEventListener(ev, function() {
-                if (ev === 'play') activeAudio = a;
-                if (!activeAudio) activeAudio = a;
-                if (window.AndroidAudio && window.AndroidAudio.onAudioEvent) {
-                  var card = a.closest('[data-title], article, li, .episode, .track, .player') || a.parentElement;
-                  var heading = card && card.querySelector('h1,h2,h3,[class*=title],[data-title]');
-                  var title = clean(a.getAttribute('data-title') || (card && card.getAttribute('data-title')) ||
-                    (heading && heading.textContent) || a.getAttribute('title') ||
-                    (document.querySelector('meta[property="og:title"]') || {}).content || document.title || 'Galaxy Progressive Podcast');
-                  var artist = clean(a.getAttribute('data-artist') || (card && card.getAttribute('data-artist')) ||
-                    (document.querySelector('meta[name="author"]') || {}).content || 'Galaxy Progressive Podcast');
-                  var img = card && card.querySelector('img');
-                  var artwork = (img && (img.currentSrc || img.src)) ||
-                    ((document.querySelector('meta[property="og:image"]') || {}).content || '');
-                  window.AndroidAudio.onAudioEvent(JSON.stringify({
-                    event: ev, title: title, artist: artist, artwork: artwork,
-                    playing: !a.paused && !a.ended,
-                    duration: isFinite(a.duration) ? Math.round(a.duration * 1000) : 0,
-                    position: Math.round((a.currentTime || 0) * 1000),
-                    index: Array.prototype.indexOf.call(document.querySelectorAll('audio'), a)
-                  }));
-                }
+                if (ev === 'play') active = a;
+                if (!active) active = a;
+                if (a !== active) return;
+                report(ev, a);
               });
             });
-            if (!a.paused && !a.ended) activeAudio = a;
+            a.addEventListener('timeupdate', function() {
+              if (a !== active) return;
+              var now = Date.now();
+              if (now - lastSync < 5000) return;
+              lastSync = now;
+              report('sync', a);
+            });
+            if (!a.paused && !a.ended) { active = a; report('play', a); }
           }
           function scan(root) {
             if (root && root.matches && root.matches('audio')) attach(root);
             if (root && root.querySelectorAll) root.querySelectorAll('audio').forEach(attach);
           }
+          function safePlay(a) {
+            try { var p = a.play(); if (p && p.catch) p.catch(function() {}); } catch (e) {}
+          }
+          function go(cur, delta) {
+            var list = tracks();
+            var i = list.indexOf(cur);
+            var t = i >= 0 ? list[i + delta] : null;
+            if (!t) return false;
+            attach(t);
+            active = t;
+            try { cur.pause(); } catch (e) {}
+            safePlay(t);
+            return true;
+          }
+
+          // Ловим и «невидимые» плееры, созданные через new Audio()
+          try {
+            var origPlay = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function() {
+              if (this instanceof HTMLAudioElement) attach(this);
+              return origPlay.apply(this, arguments);
+            };
+          } catch (e) {}
+
           scan(document);
           new MutationObserver(function(records) {
             records.forEach(function(r) { r.addedNodes.forEach(scan); });
-          }).observe(document.documentElement, {childList:true, subtree:true});
-          window.__gpMediaControl = function(action) {
-            var a = activeAudio;
-            if (!a || !document.contains(a)) a = document.querySelector('audio');
+          }).observe(document.documentElement, {childList: true, subtree: true});
+
+          window.__gpMediaControl = function(action, arg) {
+            var a = active;
+            if (!a) a = document.querySelector('audio');
             if (!a) return;
-            if (action === 'play') { var p = a.play(); if (p && p.catch) p.catch(function(){}); }
-            else if (action === 'pause') a.pause();
-            else if (a.paused) { var p2 = a.play(); if (p2 && p2.catch) p2.catch(function(){}); }
-            else a.pause();
+            var d = a.duration;
+            switch (action) {
+              case 'play': safePlay(a); break;
+              case 'pause': a.pause(); break;
+              case 'toggle': if (a.paused) safePlay(a); else a.pause(); break;
+              case 'seek':
+                if (isFinite(d)) a.currentTime = Math.max(0, Math.min(d, (arg || 0) / 1000));
+                break;
+              case 'seekby':
+                if (isFinite(d)) a.currentTime = Math.max(0, Math.min(d - 0.5, a.currentTime + (arg || 0) / 1000));
+                break;
+              case 'next':
+                if (isFinite(d)) go(a, 1);
+                break;
+              case 'prev':
+                if (!isFinite(d)) break;
+                if (a.currentTime > 5 || !go(a, -1)) a.currentTime = 0;
+                break;
+            }
           };
         })();
     """.trimIndent()
@@ -166,7 +265,9 @@ class MainActivity : Activity() {
         webView = WebView(this)
         webView.setBackgroundColor(brandColor)
         webView.addJavascriptInterface(AudioBridge(), "AndroidAudio")
-        setupMediaSession()
+
+        // Команды из системного плеера -> в сайт
+        PlaybackHub.controller = { action, arg -> controlWebAudio(action, arg) }
 
         // Экран «нет интернета»
         offlineView = LinearLayout(this).apply {
@@ -239,6 +340,18 @@ class MainActivity : Activity() {
             useWideViewPort = true
         }
 
+        // Прогресс загрузки: убираем заставку, не дожидаясь «хвостов» (медленные картинки,
+        // сторонние скрипты), которые могут задерживать onPageFinished на десятки секунд
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (newProgress >= 60 && !scriptsInjected && !hasError) {
+                    scriptsInjected = true
+                    injectScripts(view)
+                }
+                if (newProgress >= 75 && !hasError) hideSplash()
+            }
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri: Uri = request.url
@@ -253,18 +366,18 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 hasError = false
+                scriptsInjected = false
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (!hasError) {
                     offlineView.visibility = View.GONE
-                    view?.evaluateJavascript(cleanCss, null)
-                    view?.evaluateJavascript(audioWatcherJs, null)
+                    injectScripts(view)
+                    scriptsInjected = true
                     if (fixedColor.isEmpty()) {
                         view?.evaluateJavascript(detectColorJs) { result -> onColorDetected(result) }
                     }
                     hideSplash()
-                    runPendingMediaAction()
                 }
             }
 
@@ -273,11 +386,12 @@ class MainActivity : Activity() {
                 request: WebResourceRequest?,
                 error: WebResourceError?
             ) {
-                if (request?.isForMainFrame == true) {
-                    hasError = true
-                    offlineView.visibility = View.VISIBLE
-                    hideSplash()
-                }
+                if (request?.isForMainFrame == true) showOffline()
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                handler?.cancel()
+                showOffline()
             }
         }
 
@@ -289,143 +403,119 @@ class MainActivity : Activity() {
             registerReceiver(onDownloaded, filter)
         }
 
+        var freshStart = true
         if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState)
-            splash.visibility = View.GONE
-            splashShown = false
-        } else {
+            val restored = webView.restoreState(savedInstanceState)
+            if (restored != null) {
+                splash.visibility = View.GONE
+                splashShown = false
+                freshStart = false
+            }
+        }
+        if (freshStart) {
             webView.loadUrl(siteUrl)
-            handleMediaIntent(intent)
             checkForUpdate()
+            // Страховка: что бы ни случилось с загрузкой, заставка исчезнет
+            splash.postDelayed({ hideSplash() }, splashMaxMs)
         }
     }
 
-    // ---------- Системный аудиоплеер ----------
+    private fun injectScripts(view: WebView?) {
+        view?.evaluateJavascript(cleanCss, null)
+        view?.evaluateJavascript(audioWatcherJs, null)
+    }
+
+    private fun showOffline() {
+        hasError = true
+        offlineView.visibility = View.VISIBLE
+        hideSplash()
+    }
+
+    // ---------- Системный плеер ----------
 
     private inner class AudioBridge {
         @JavascriptInterface
         fun onAudioEvent(payload: String) {
             runOnUiThread {
                 try {
-                    val data = JSONObject(payload)
-                    val event = data.optString("event")
-                    audioTitle = data.optString("title", audioTitle).ifBlank { audioTitle }
-                    audioArtist = data.optString("artist", audioArtist).ifBlank { audioArtist }
-                    audioDuration = data.optLong("duration", audioDuration)
-                    audioPosition = data.optLong("position", audioPosition)
-                    audioPlaying = data.optBoolean("playing", audioPlaying)
-                    updateMediaMetadata()
-                    updatePlaybackState()
-                    if (event == "play" || event == "pause" || event == "ended") {
-                        if (event == "play") {
-                            mediaSession.isActive = true
-                            requestNotificationPermissionIfNeeded()
-                        }
-                        updateMediaNotification()
-                    }
-                } catch (_: Exception) { }
+                    handleAudioEvent(JSONObject(payload))
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
-    private fun setupMediaSession() {
-        mediaSession = MediaSession(this, "GalaxyProgressiveMediaSession")
-        mediaSession.setFlags(
-            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
-                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
-        )
-        mediaSession.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() { controlWebAudio("play") }
-            override fun onPause() { controlWebAudio("pause") }
-            override fun onStop() { controlWebAudio("pause") }
-        })
-        updateMediaMetadata()
-        updatePlaybackState()
+    private fun handleAudioEvent(d: JSONObject) {
+        val playing = d.optBoolean("playing", false)
+        uiHandler.removeCallbacks(applyPendingAudio)
+        if (!playing && PlaybackHub.playing) {
+            // Возможно, это переключение выпуска: ждём, не начнётся ли следующий
+            pendingAudio = d
+            uiHandler.postDelayed(applyPendingAudio, 450)
+        } else {
+            pendingAudio = null
+            applyAudioState(d)
+        }
     }
 
-    private fun controlWebAudio(action: String) {
-        if (!::webView.isInitialized) {
-            pendingMediaAction = action
-            return
+    private fun applyAudioState(d: JSONObject) {
+        val h = PlaybackHub
+        val event = d.optString("event")
+        val playing = d.optBoolean("playing", false)
+        val title = d.optString("title", "").ifBlank { h.title }
+        val artist = d.optString("artist", "").ifBlank { h.artist }
+        val live = d.optBoolean("live", false)
+        val duration = d.optLong("duration", 0L)
+        val hasPrev = d.optBoolean("hasPrev", false)
+        val hasNext = d.optBoolean("hasNext", false)
+        val artwork = d.optString("artwork", "")
+
+        val changed = playing != h.playing || title != h.title || artist != h.artist ||
+            live != h.live || duration != h.durationMs ||
+            hasPrev != h.hasPrev || hasNext != h.hasNext || artwork != h.artworkUrl
+
+        h.title = title
+        h.artist = artist
+        h.live = live
+        h.durationMs = duration
+        h.hasPrev = hasPrev
+        h.hasNext = hasNext
+        h.positionMs = d.optLong("position", 0L)
+        h.playing = playing
+        if (artwork != h.artworkUrl) h.setArtwork(this, artwork)
+
+        if (playing) {
+            ensureServiceRunning()
+            if (event == "play") requestNotificationPermissionIfNeeded()
         }
+        val s = h.service
+        if (s != null) {
+            if (changed) s.refresh() else s.updateState()
+        }
+    }
+
+    private fun ensureServiceRunning() {
+        if (PlaybackHub.service != null) return
+        val i = Intent(this, PlaybackService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun controlWebAudio(action: String, arg: Long = 0L) {
+        if (!::webView.isInitialized) return
         webView.post {
-            webView.evaluateJavascript("if(window.__gpMediaControl)window.__gpMediaControl('$action');", null)
-        }
-    }
-
-    private fun runPendingMediaAction() {
-        val action = pendingMediaAction ?: return
-        pendingMediaAction = null
-        controlWebAudio(action)
-    }
-
-    private fun updateMediaMetadata() {
-        if (!::mediaSession.isInitialized) return
-        val metadata = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, audioTitle)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, audioArtist)
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, audioAlbum)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, audioDuration)
-            .build()
-        mediaSession.setMetadata(metadata)
-    }
-
-    private fun updatePlaybackState() {
-        if (!::mediaSession.isInitialized) return
-        val state = if (audioPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
-        mediaSession.setPlaybackState(
-            PlaybackState.Builder()
-                .setActions(actions)
-                .setState(state, audioPosition, if (audioPlaying) 1f else 0f)
-                .build()
-        )
-    }
-
-    private fun createMediaPendingIntent(action: String, requestCode: Int): PendingIntent {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            this.action = action
-            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
-        return PendingIntent.getActivity(this, requestCode, intent, flags)
-    }
-
-    private fun updateMediaNotification() {
-        if (!::mediaSession.isInitialized) return
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (!audioPlaying && audioPosition == 0L) {
-            manager.cancel(mediaNotificationId)
-            return
-        }
-        if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(
-                NotificationChannel(mediaChannelId, "Воспроизведение", NotificationManager.IMPORTANCE_LOW)
+            webView.evaluateJavascript(
+                "if(window.__gpMediaControl)window.__gpMediaControl('$action',$arg);", null
             )
         }
-        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, mediaChannelId)
-            else Notification.Builder(this)
-        val toggleAction = if (audioPlaying) "media_pause" else "media_play"
-        val toggleIcon = if (audioPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-        val notification = builder
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(audioTitle)
-            .setContentText(audioArtist)
-            .setContentIntent(createMediaPendingIntent("media_open", 7314))
-            .setOngoing(audioPlaying)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setCategory(Notification.CATEGORY_TRANSPORT)
-            .addAction(toggleIcon, if (audioPlaying) "Пауза" else "Продолжить", createMediaPendingIntent(toggleAction, 7312))
-            .setStyle(Notification.MediaStyle().setMediaSession(mediaSession.sessionToken).setShowActionsInCompactView(0))
-            .build()
-        try { manager.notify(mediaNotificationId, notification) } catch (_: SecurityException) { }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7313)
         }
     }
@@ -437,26 +527,10 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 7313 && grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            updateMediaNotification()
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            PlaybackHub.service?.refresh()
         }
-    }
-
-    private fun handleMediaIntent(intent: Intent?) {
-        when (intent?.action) {
-            "media_play" -> pendingMediaAction = "play"
-            "media_pause" -> pendingMediaAction = "pause"
-            "media_open" -> { }
-        }
-        if (pageReady && webViewReady()) runPendingMediaAction()
-    }
-
-    private fun webViewReady(): Boolean = ::webView.isInitialized
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleMediaIntent(intent)
     }
 
     // ---------- Цвет шторки ----------
@@ -506,7 +580,7 @@ class MainActivity : Activity() {
 
     // ---------- Загрузочный экран ----------
 
-        private fun hideSplash() {
+    private fun hideSplash() {
         pageReady = true
         tryHideSplash()
     }
@@ -515,11 +589,23 @@ class MainActivity : Activity() {
         if (!splashShown || !pageReady) return
         splashShown = false
         val wait = 900 - (System.currentTimeMillis() - startTime)
-        splash.postDelayed({
-            splash.animate().alpha(0f).setDuration(350).withEndAction {
-                splash.visibility = View.GONE
-            }.start()
-        }, if (wait > 0) wait else 0)
+        splash.postDelayed({ fadeOutSplash() }, if (wait > 0) wait else 0)
+    }
+
+    private fun fadeOutSplash() {
+        splash.animate().cancel()
+        splash.animate().alpha(0f).setDuration(350).withEndAction {
+            splash.visibility = View.GONE
+        }.start()
+        // Страховка: если анимация была прервана (например, приложение свернули)
+        splash.postDelayed({ splash.visibility = View.GONE }, 800)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!splashShown && splash.visibility == View.VISIBLE && splash.alpha < 1f) {
+            splash.visibility = View.GONE
+        }
     }
 
     // ---------- Обновления через GitHub Releases ----------
@@ -624,9 +710,18 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(onDownloaded) } catch (_: Exception) {}
-        if (::mediaSession.isInitialized) {
-            mediaSession.isActive = false
-            mediaSession.release()
+        uiHandler.removeCallbacksAndMessages(null)
+        PlaybackHub.controller = null
+        if (isFinishing) {
+            // Приложение закрыто: останавливаем звук, сервис и уведомление
+            try {
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.loadUrl("about:blank")
+                webView.destroy()
+            } catch (_: Exception) {
+            }
+            stopService(Intent(this, PlaybackService::class.java))
+            PlaybackHub.reset()
         }
         super.onDestroy()
     }
@@ -638,6 +733,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+        when {
+            webView.canGoBack() -> webView.goBack()
+            // Если играет — сворачиваем, а не закрываем, чтобы звук не прервался
+            PlaybackHub.playing -> moveTaskToBack(true)
+            else -> super.onBackPressed()
+        }
     }
 }
