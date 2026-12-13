@@ -24,6 +24,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -362,7 +363,7 @@ class MainActivity : Activity() {
         webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
             try {
                 val cookies = CookieManager.getInstance().getCookie(url) ?: ""
-                val fileName = URLUtilGuessFileName(url, contentDisposition, mimeType)
+                val fileName = guessEpisodeFileName(url, contentDisposition, mimeType)
                 val req = DownloadManager.Request(Uri.parse(url))
                     .setTitle(fileName)
                     .setDescription("Galaxy Progressive Podcast")
@@ -463,11 +464,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun URLUtilGuessFileName(url: String, contentDisposition: String?, mimeType: String?): String {
-        val cdMatch = contentDisposition?.let { Regex("filename=\"?([^\";]+)\"?").find(it)?.groupValues?.get(1) }
-        if (!cdMatch.isNullOrBlank()) return cdMatch
-        val cleanPath = Uri.parse(url).lastPathSegment?.takeIf { it.isNotBlank() } ?: "episode.mp3"
-        return if (cleanPath.contains(".")) cleanPath else "$cleanPath.mp3"
+    private fun guessEpisodeFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+        val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+        return if (guessed.isNullOrBlank()) "episode.mp3" else guessed
     }
 
     private fun injectScripts(view: WebView?) {
