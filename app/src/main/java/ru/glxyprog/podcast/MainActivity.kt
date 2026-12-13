@@ -8,19 +8,20 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -246,6 +247,16 @@ class MainActivity : Activity() {
         })();
     """.trimIndent()
 
+    private fun isAllowedAuthOrSiteHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == siteHost ||
+            h.endsWith(".$siteHost") ||
+            h == "yandex.ru" ||
+            h.endsWith(".yandex.ru") ||
+            h == "ya.ru" ||
+            h.endsWith(".ya.ru")
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -265,6 +276,11 @@ class MainActivity : Activity() {
         webView = WebView(this)
         webView.setBackgroundColor(brandColor)
         webView.addJavascriptInterface(AudioBridge(), "AndroidAudio")
+
+        // Разрешаем куки для авторизации и сохранения сессии в WebView
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
 
         // Команды из системного плеера -> в сайт
         PlaybackHub.controller = { action, arg -> controlWebAudio(action, arg) }
@@ -338,6 +354,32 @@ class MainActivity : Activity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             loadWithOverviewMode = true
             useWideViewPort = true
+            // Убираем маркер "; wv" из User-Agent, чтобы Яндекс ID не блокировал вход из WebView
+            userAgentString = userAgentString.replace("; wv)", ")").replace(" wv)", ")")
+        }
+
+        // Скачивание выпусков из WebView с передачей кук сессии
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            try {
+                val cookies = CookieManager.getInstance().getCookie(url) ?: ""
+                val fileName = URLUtilGuessFileName(url, contentDisposition, mimeType)
+                val req = DownloadManager.Request(Uri.parse(url))
+                    .setTitle(fileName)
+                    .setDescription("Galaxy Progressive Podcast")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                if (cookies.isNotEmpty()) {
+                    req.addRequestHeader("Cookie", cookies)
+                }
+                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(req)
+                Toast.makeText(this, "Скачивание началось…", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Exception) {
+                }
+            }
         }
 
         // Прогресс загрузки: убираем заставку, не дожидаясь «хвостов» (медленные картинки,
@@ -356,7 +398,7 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri: Uri = request.url
                 val host = uri.host ?: ""
-                return if (host == siteHost || host.endsWith(".$siteHost")) {
+                return if (isAllowedAuthOrSiteHost(host)) {
                     false
                 } else {
                     try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: Exception) {}
@@ -370,6 +412,7 @@ class MainActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                CookieManager.getInstance().flush()
                 if (!hasError) {
                     offlineView.visibility = View.GONE
                     injectScripts(view)
@@ -418,6 +461,13 @@ class MainActivity : Activity() {
             // Страховка: что бы ни случилось с загрузкой, заставка исчезнет
             splash.postDelayed({ hideSplash() }, splashMaxMs)
         }
+    }
+
+    private fun URLUtilGuessFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+        val cdMatch = contentDisposition?.let { Regex("filename=\"?([^\";]+)\"?").find(it)?.groupValues?.get(1) }
+        if (!cdMatch.isNullOrBlank()) return cdMatch
+        val cleanPath = Uri.parse(url).lastPathSegment?.takeIf { it.isNotBlank() } ?: "episode.mp3"
+        return if (cleanPath.contains(".")) cleanPath else "$cleanPath.mp3"
     }
 
     private fun injectScripts(view: WebView?) {
