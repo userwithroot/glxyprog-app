@@ -6,13 +6,20 @@ on:
       - '*.kts'
       - '.github/workflows/**'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a release from main (unchecked = validation only)'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -22,11 +29,143 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - run: gradle assembleRelease -Pvc=${{ github.run_number }}
-      - run: mv app/build/outputs/apk/release/app-release.apk GalaxyProg.apk
+      - name: Build unsigned APK
+        run: gradle assembleRelease -Pvc=${{ github.run_number }}
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          GLXYPROG_KEYSTORE_B64: ${{ secrets.GLXYPROG_KEYSTORE_B64 }}
+          GLXYPROG_KEYSTORE_PASSWORD: ${{ secrets.GLXYPROG_KEYSTORE_PASSWORD }}
+          GLXYPROG_KEY_PASSWORD: ${{ secrets.GLXYPROG_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${GLXYPROG_KEYSTORE_B64:?Set GLXYPROG_KEYSTORE_B64 in Actions secrets}"
+          : "${GLXYPROG_KEYSTORE_PASSWORD:?Set GLXYPROG_KEYSTORE_PASSWORD in Actions secrets}"
+          : "${GLXYPROG_KEY_PASSWORD:?Set GLXYPROG_KEY_PASSWORD in Actions secrets}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/glxyprog-signing.XXXXXX")
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$GLXYPROG_KEYSTORE_B64" | base64 --decode > "$keystore"
+          unset GLXYPROG_KEYSTORE_B64
+          tools="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK not found}}/build-tools/34.0.0"
+          test -x "$tools/apksigner"
+          test -x "$tools/zipalign"
+          unsigned=app/build/outputs/apk/release/app-release-unsigned.apk
+          test -f "$unsigned"
+          "$tools/zipalign" -f 4 "$unsigned" "$RUNNER_TEMP/glxyprog-aligned.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias glxyprog-release \
+            --ks-pass env:GLXYPROG_KEYSTORE_PASSWORD --key-pass env:GLXYPROG_KEY_PASSWORD \
+            --lineage app/signing/glxyprog-lineage.bin --rotation-min-sdk-version 28 \
+            --v1-signing-enabled false --v2-signing-enabled false \
+            --v3-signing-enabled true --v4-signing-enabled false \
+            --out GalaxyProg.apk "$RUNNER_TEMP/glxyprog-aligned.apk"
+          verification=$("$tools/apksigner" verify --verbose --print-certs GalaxyProg.apk)
+          printf '%s\n' "$verification"
+          grep -Fx 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$verification"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: c7d9f1b726a1ace22b82e51eb990542820c60f6a21d8827ca4d61ab5a3273b8c' <<< "$verification"
+          "$tools/apksigner" lineage --in GalaxyProg.apk --print-certs --verbose
+          "$tools/zipalign" -c 4 GalaxyProg.apk
+      - name: Save verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: glxyprog-apk
+          path: GalaxyProg.apk
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: glxyprog-apk
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
           name: Версия ${{ github.run_number }}
           files: GalaxyProg.apk
           make_latest: true
+
+  migration-test:
+    needs: build
+    if: github.ref == 'refs/heads/security/rotate-release-key'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [28, 35]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: glxyprog-apk
+          path: candidate
+      - name: Download last old-key release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v24 --repo userwithroot/glxyprog-app --pattern GalaxyProg.apk --output previous.apk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Install Android emulator image
+        shell: bash
+        env:
+          API: ${{ matrix.api }}
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager=$(find "$sdk/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
+          test -x "$manager"
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/platform-tools" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$sdk" --install "emulator" "platform-tools" "system-images;android-${API};google_apis;x86_64"
+          export ANDROID_USER_HOME="$RUNNER_TEMP/glxyprog-android-home"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/glxyprog-avds"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$(dirname "$manager")/avdmanager" create avd --force --name glxyprog-test --package "system-images;android-${API};google_apis;x86_64" --path "$ANDROID_AVD_HOME/glxyprog-test.avd"
+          "$sdk/emulator/emulator" -list-avds | grep -Fx glxyprog-test
+          test -f "$ANDROID_AVD_HOME/glxyprog-test.ini"
+      - name: Validate in-place update from v24
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/emulator/emulator" -avd glxyprog-test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'adb emu kill || true; tail -50 "$RUNNER_TEMP/emulator.log" || true' EXIT
+          for i in $(seq 1 36); do
+            kill -0 "$emulator_pid" || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+            if adb devices | grep -Eq '^emulator-[0-9]+[[:space:]]+device$'; then break; fi
+            sleep 5
+          done
+          timeout 10 adb wait-for-device
+          timeout 420 bash -c 'until adb shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 5; done'
+          adb shell input keyevent 82 || true
+          adb install previous.apk
+          old_dump=$(adb shell dumpsys package ru.glxyprog.podcast)
+          grep -q 'versionCode=24' <<< "$old_dump"
+          first=$(sed -n 's/.*firstInstallTime=\(.*\)/\1/p' <<< "$old_dump" | head -1 | tr -d '\r')
+          test -n "$first"
+          uid=$(sed -n 's/.*\(userId\|appId\)=\([0-9]*\).*/\2/p' <<< "$old_dump" | head -1 | tr -d '\r')
+          test -n "$uid"
+          adb install -r candidate/GalaxyProg.apk
+          new_dump=$(adb shell dumpsys package ru.glxyprog.podcast)
+          grep -q "versionCode=${EXPECTED_VERSION} " <<< "$new_dump"
+          first_after=$(sed -n 's/.*firstInstallTime=\(.*\)/\1/p' <<< "$new_dump" | head -1 | tr -d '\r')
+          uid_after=$(sed -n 's/.*\(userId\|appId\)=\([0-9]*\).*/\2/p' <<< "$new_dump" | head -1 | tr -d '\r')
+          test "$first" = "$first_after"
+          test "$uid" = "$uid_after"
+          echo "PASS: v24 -> ${EXPECTED_VERSION} installed in place; firstInstallTime and UID unchanged"
