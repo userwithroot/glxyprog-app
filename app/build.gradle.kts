@@ -11,25 +11,19 @@ android {
 
     defaultConfig {
         applicationId = "ru.glxyprog.podcast"
-        minSdk = 24
+        minSdk = 28
         targetSdk = 34
         versionCode = buildNumber
         versionName = "1.$buildNumber"
     }
 
-    signingConfigs {
-        create("release") {
-            storeFile = file("release.keystore")
-            storePassword = "galaxyprog"
-            keyAlias = "galaxy"
-            keyPassword = "galaxyprog"
-        }
-    }
+    // Сохраняем компактный APK после повышения минимальной версии Android.
+    packaging { dex { useLegacyPackaging = true } }
 
+    // Release APK подписывается защищённым ключом в CI.
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {

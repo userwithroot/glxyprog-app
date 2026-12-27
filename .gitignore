@@ -1,0 +1,10 @@
+# Private Android signing material
+*.jks
+*.keystore
+*.p12
+*.key
+*.pk8
+keystore.properties
+local.properties
+.gradle/
+**/build/
