@@ -29,6 +29,296 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
+      - name: Apply RuStore source patch
+        if: github.ref == 'refs/heads/rustore-apk-build'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --whitespace=nowarn <<'RUSTORE_PATCH'
+          --- a/README.md
+          +++ b/README.md
+          @@ -6,13 +6,12 @@
+           
+           - Прослушивание выпусков Galaxy Progressive Podcast.
+           - Онлайн-радио 24/7.
+          -- Проверка обновлений прямо в приложении.
+           
+           ## Скачать
+           
+           [**Скачать последнюю версию APK**](https://github.com/userwithroot/glxyprog-app/releases/latest/download/GalaxyProg.apk) · [Все версии](https://github.com/userwithroot/glxyprog-app/releases)
+           
+          -**Требования:** Android 9 или новее, подключение к интернету. Новые версии устанавливаются поверх предыдущих.
+          +**Требования:** Android 9 или новее, подключение к интернету. Обновления устанавливаются через магазин приложений или вручную, вне приложения.
+           
+           ## Ссылки
+           
+          --- a/app/build.gradle.kts
+          +++ b/app/build.gradle.kts
+          @@ -32,7 +32,3 @@
+               }
+               kotlinOptions { jvmTarget = "17" }
+           }
+          -
+          -dependencies {
+          -    implementation("androidx.core:core:1.13.1")
+          -}
+          --- a/app/src/main/AndroidManifest.xml
+          +++ b/app/src/main/AndroidManifest.xml
+          @@ -2,7 +2,6 @@
+           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+           
+               <uses-permission android:name="android.permission.INTERNET" />
+          -    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+          @@ -32,15 +31,5 @@
+                   <receiver
+                       android:name=".MediaActionReceiver"
+                       android:exported="false" />
+          -
+          -        <provider
+          -            android:name="androidx.core.content.FileProvider"
+          -            android:authorities="${applicationId}.fileprovider"
+          -            android:exported="false"
+          -            android:grantUriPermissions="true">
+          -            <meta-data
+          -                android:name="android.support.FILE_PROVIDER_PATHS"
+          -                android:resource="@xml/file_paths" />
+          -        </provider>
+               </application>
+           </manifest>
+          --- a/app/src/main/java/ru/glxyprog/podcast/MainActivity.kt
+          +++ b/app/src/main/java/ru/glxyprog/podcast/MainActivity.kt
+          @@ -2,12 +2,8 @@
+           
+           import android.annotation.SuppressLint
+           import android.app.Activity
+          -import android.app.AlertDialog
+           import android.app.DownloadManager
+          -import android.content.BroadcastReceiver
+          -import android.content.Context
+           import android.content.Intent
+          -import android.content.IntentFilter
+           import android.content.pm.PackageManager
+           import android.graphics.Color
+           import android.graphics.drawable.GradientDrawable
+          @@ -18,7 +14,6 @@
+           import android.os.Environment
+           import android.os.Handler
+           import android.os.Looper
+          -import android.provider.Settings
+           import android.view.Gravity
+           import android.view.View
+           import android.view.ViewGroup
+          @@ -38,19 +33,13 @@
+           import android.widget.LinearLayout
+           import android.widget.TextView
+           import android.widget.Toast
+          -import androidx.core.content.FileProvider
+           import org.json.JSONObject
+          -import java.io.File
+          -import java.net.HttpURLConnection
+          -import java.net.URL
+           
+           class MainActivity : Activity() {
+           
+               // ====== НАСТРОЙКИ ======
+               private val siteUrl = "https://glxyprog.ru/"
+               private val siteHost = "glxyprog.ru"
+          -    // Репозиторий, откуда берутся обновления: "логин/имя_репозитория"
+          -    private val githubRepo = "userwithroot/glxyprog-app"
+               // Если цвет шторки определился неверно — впишите свой, например "#0A0A1F"
+               private val fixedColor = ""
+               // Через сколько мс заставка исчезнет в любом случае (защита от «зависания»)
+          @@ -63,7 +52,6 @@
+               private var hasError = false
+               private var splashShown = true
+               private var startTime = 0L
+          -    private var downloadId = -1L
+               private var brandColor = Color.parseColor("#101018")
+               private var pageReady = false
+               private var scriptsInjected = false
+          @@ -362,9 +350,17 @@
+           
+                   // Скачивание выпусков из WebView с передачей кук сессии
+                   webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+          +            if (isApkDownload(url, mimeType)) {
+          +                Toast.makeText(this, "Загрузка APK-файлов не поддерживается", Toast.LENGTH_SHORT).show()
+          +                return@setDownloadListener
+          +            }
+                       try {
+          +                val fileName = guessEpisodeFileName(url, contentDisposition, mimeType)
+          +                if (isApkDownload(url, mimeType, fileName)) {
+          +                    Toast.makeText(this, "Загрузка APK-файлов не поддерживается", Toast.LENGTH_SHORT).show()
+          +                    return@setDownloadListener
+          +                }
+                           val cookies = CookieManager.getInstance().getCookie(url) ?: ""
+          -                val fileName = guessEpisodeFileName(url, contentDisposition, mimeType)
+                           val req = DownloadManager.Request(Uri.parse(url))
+                               .setTitle(fileName)
+                               .setDescription("Galaxy Progressive Podcast")
+          @@ -399,6 +395,10 @@
+                   webView.webViewClient = object : WebViewClient() {
+                       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                           val uri: Uri = request.url
+          +                if (isApkDownload(uri.toString())) {
+          +                    Toast.makeText(this@MainActivity, "Загрузка APK-файлов не поддерживается", Toast.LENGTH_SHORT).show()
+          +                    return true
+          +                }
+                           val host = uri.host ?: ""
+                           return if (isAllowedAuthOrSiteHost(host)) {
+                               false
+          @@ -440,14 +440,6 @@
+                       }
+                   }
+           
+          -        // Приём события «загрузка обновления завершена»
+          -        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+          -        if (Build.VERSION.SDK_INT >= 33) {
+          -            registerReceiver(onDownloaded, filter, Context.RECEIVER_EXPORTED)
+          -        } else {
+          -            registerReceiver(onDownloaded, filter)
+          -        }
+          -
+                   var freshStart = true
+                   if (savedInstanceState != null) {
+                       val restored = webView.restoreState(savedInstanceState)
+          @@ -459,10 +451,16 @@
+                   }
+                   if (freshStart) {
+                       webView.loadUrl(siteUrl)
+          -            checkForUpdate()
+                       // Страховка: что бы ни случилось с загрузкой, заставка исчезнет
+                       splash.postDelayed({ hideSplash() }, splashMaxMs)
+                   }
+          +    }
+          +
+          +    private fun isApkDownload(url: String, mimeType: String? = null, fileName: String? = null): Boolean {
+          +        return Uri.parse(url).lastPathSegment?.endsWith(".apk", ignoreCase = true) == true ||
+          +            fileName?.endsWith(".apk", ignoreCase = true) == true ||
+          +            mimeType?.substringBefore(';')?.trim()
+          +                ?.equals("application/vnd.android.package-archive", ignoreCase = true) == true
+               }
+           
+               private fun guessEpisodeFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+          @@ -658,108 +656,9 @@
+                   }
+               }
+           
+          -    // ---------- Обновления через GitHub Releases ----------
+          -
+          -    private fun currentVersionCode(): Int {
+          -        val pi = packageManager.getPackageInfo(packageName, PackageManager.GET_META_DATA)
+          -        return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt()
+          -        else @Suppress("DEPRECATION") pi.versionCode
+          -    }
+          -
+          -    private fun checkForUpdate() {
+          -        Thread {
+          -            try {
+          -                val conn = URL("https://api.github.com/repos/$githubRepo/releases/latest")
+          -                    .openConnection() as HttpURLConnection
+          -                conn.connectTimeout = 8000
+          -                conn.readTimeout = 8000
+          -                conn.setRequestProperty("Accept", "application/vnd.github+json")
+          -                conn.setRequestProperty("User-Agent", "GalaxyProgApp")
+          -                if (conn.responseCode != 200) return@Thread
+          -                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+          -                val latest = json.getString("tag_name").filter { it.isDigit() }.toIntOrNull()
+          -                    ?: return@Thread
+          -                if (latest <= currentVersionCode()) return@Thread
+          -                val assets = json.getJSONArray("assets")
+          -                var apkUrl: String? = null
+          -                for (i in 0 until assets.length()) {
+          -                    val a = assets.getJSONObject(i)
+          -                    if (a.getString("name").endsWith(".apk")) {
+          -                        apkUrl = a.getString("browser_download_url")
+          -                        break
+          -                    }
+          -                }
+          -                val url = apkUrl ?: return@Thread
+          -                runOnUiThread { if (!isFinishing) showUpdateDialog(url) }
+          -            } catch (_: Exception) {
+          -            }
+          -        }.start()
+          -    }
+          -
+          -    private fun showUpdateDialog(url: String) {
+          -        AlertDialog.Builder(this)
+          -            .setTitle("Доступно обновление")
+          -            .setMessage("Вышла новая версия приложения. Обновить сейчас?")
+          -            .setPositiveButton("Обновить") { _, _ -> startDownload(url) }
+          -            .setNegativeButton("Позже", null)
+          -            .show()
+          -    }
+          -
+          -    private fun startDownload(url: String) {
+          -        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+          -            Toast.makeText(
+          -                this,
+          -                "Разрешите установку из этого источника, затем перезапустите приложение",
+          -                Toast.LENGTH_LONG
+          -            ).show()
+          -            startActivity(
+          -                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+          -            )
+          -            return
+          -        }
+          -        val file = File(getExternalFilesDir(null), "update.apk")
+          -        if (file.exists()) file.delete()
+          -        val request = DownloadManager.Request(Uri.parse(url))
+          -            .setTitle("Galaxy Progressive")
+          -            .setDescription("Загрузка обновления")
+          -            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+          -            .setDestinationInExternalFilesDir(this, null, "update.apk")
+          -        val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+          -        downloadId = dm.enqueue(request)
+          -        Toast.makeText(this, "Загрузка обновления…", Toast.LENGTH_SHORT).show()
+          -    }
+          -
+          -    private val onDownloaded = object : BroadcastReceiver() {
+          -        override fun onReceive(context: Context, intent: Intent) {
+          -            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+          -            if (id != downloadId) return
+          -            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+          -            val c = dm.query(DownloadManager.Query().setFilterById(id))
+          -            var ok = false
+          -            if (c.moveToFirst()) {
+          -                val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+          -                ok = status == DownloadManager.STATUS_SUCCESSFUL
+          -            }
+          -            c.close()
+          -            if (ok) installApk()
+          -        }
+          -    }
+          -
+          -    private fun installApk() {
+          -        val file = File(getExternalFilesDir(null), "update.apk")
+          -        if (!file.exists()) return
+          -        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+          -        val intent = Intent(Intent.ACTION_VIEW).apply {
+          -            setDataAndType(uri, "application/vnd.android.package-archive")
+          -            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+          -        }
+          -        startActivity(intent)
+          -    }
+          -
+               // ---------- Системное ----------
+           
+               override fun onDestroy() {
+          -        try { unregisterReceiver(onDownloaded) } catch (_: Exception) {}
+                   uiHandler.removeCallbacksAndMessages(null)
+                   PlaybackHub.controller = null
+                   if (isFinishing) {
+          --- a/app/src/main/res/xml/file_paths.xml
+          +++ /dev/null
+          @@ -1,4 +0,0 @@
+          -<?xml version="1.0" encoding="utf-8"?>
+          -<paths>
+          -    <external-files-path name="apk" path="." />
+          -</paths>
+          RUSTORE_PATCH
       - name: Build unsigned APK
         run: gradle assembleRelease -Pvc=${{ github.run_number }}
       - name: Sign and verify APK
@@ -52,6 +342,11 @@ jobs:
           test -x "$tools/zipalign"
           unsigned=app/build/outputs/apk/release/app-release-unsigned.apk
           test -f "$unsigned"
+          permissions=$("$tools/aapt" dump permissions "$unsigned")
+          if grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$permissions"; then
+            echo "ERROR: APK declares a forbidden package-install permission" >&2
+            exit 1
+          fi
           "$tools/zipalign" -f 4 "$unsigned" "$RUNNER_TEMP/glxyprog-aligned.apk"
           "$tools/apksigner" sign --ks "$keystore" --ks-key-alias glxyprog-release \
             --ks-pass env:GLXYPROG_KEYSTORE_PASSWORD --key-pass env:GLXYPROG_KEY_PASSWORD \
